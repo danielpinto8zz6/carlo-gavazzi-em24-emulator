@@ -134,6 +134,27 @@ void CarloGavazziServer::handleClient(WiFiClient &client) {
       return;
     }
 
+    // Do not serve 0.0 kWh before the first valid Chint 0x4000 read, and return Exception 0x0B
+    // on measurement registers when the Chint RS-485 link is offline/stale so Victron ESS
+    // detects "Grid meter lost" instead of assuming 0 W. (Keep Model ID 0x000B probing working.)
+    uint16_t endAddr = startAddr + regCount - 1;
+    bool touchesEnergy = (endAddr >= 0x0034 && startAddr <= 0x0035) ||
+                         (endAddr >= 0x0040 && startAddr <= 0x004F);
+    bool touchesMeasurements = (startAddr <= 0x004F) &&
+                               !(startAddr == 0x000B && regCount == 1);
+    bool meterStale = (!stats.meter_online || (millis() - t.last_update > 5000));
+    if ((touchesEnergy && !t.energy_valid) || (touchesMeasurements && meterStale)) {
+      uint8_t resp[9];
+      resp[0] = header[0]; resp[1] = header[1];
+      resp[2] = 0; resp[3] = 0;
+      resp[4] = 0; resp[5] = 3;
+      resp[6] = unitId;
+      resp[7] = fc | 0x80;
+      resp[8] = 0x0B; // Gateway Target Device Failed to Respond
+      client.write(resp, 9);
+      return;
+    }
+
     uint16_t byteCount = regCount * 2;
     uint16_t respPduLen = 3 + byteCount; // Unit ID + FC + ByteCount + Data
     uint8_t resp[260];

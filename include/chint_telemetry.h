@@ -15,6 +15,7 @@ struct ChintTelemetry {
   float frequency;        // Hertz (Hz)
   float import_kwh;       // Total active import energy (kWh)
   float export_kwh;       // Total active export energy (kWh)
+  bool energy_valid;      // True once first valid 0x4000 energy read succeeds
   uint32_t last_update;   // Millis timestamp of latest valid reading
 
 };

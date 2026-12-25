@@ -233,7 +233,7 @@ void ChintMqttPublisher::publishState() {
     doc["reactive_power"] = round2(data.reactive_power);
     doc["apparent_power"] = round2(data.apparent_power);
 
-    if (data.import_kwh > 0.0f || data.export_kwh > 0.0f) {
+    if (data.energy_valid && (data.import_kwh > 0.0f || data.export_kwh > 0.0f)) {
       doc["import_kwh"] = round2(data.import_kwh);
       doc["export_kwh"] = round2(data.export_kwh);
     }

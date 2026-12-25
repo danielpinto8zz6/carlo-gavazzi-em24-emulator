@@ -284,8 +284,9 @@ void DDSU666Master::loop() {
   }
 
   // 2. Periodic Chint Energy Accumulator Query (0x4000, 12 registers)
-  // Poll immediately on first startup, then every ENERGY_POLL_INTERVAL_MS (30s)
-  if (_lastEnergyPoll == 0 || (now - _lastEnergyPoll >= ENERGY_POLL_INTERVAL_MS)) {
+  // Poll immediately on first startup (retry every 1s until valid), then every ENERGY_POLL_INTERVAL_MS (30s)
+  uint32_t energyInterval = _telemetry.energy_valid ? ENERGY_POLL_INTERVAL_MS : 1000UL;
+  if (_lastEnergyPoll == 0 || (now - _lastEnergyPoll >= energyInterval)) {
     _lastEnergyPoll = now;
     delay(MODBUS_INTER_FRAME_DELAY_MS);
 
@@ -296,8 +297,17 @@ void DDSU666Master::loop() {
       float imp_kwh = parseIEEE754(&data[0]);  // 0x4000
       float exp_kwh = parseIEEE754(&data[20]); // 0x400A
       portENTER_CRITICAL(&_spinlock);
-      if (!std::isnan(imp_kwh) && imp_kwh >= 0.0f) _telemetry.import_kwh = imp_kwh;
-      if (!std::isnan(exp_kwh) && exp_kwh >= 0.0f) _telemetry.export_kwh = exp_kwh;
+      bool impValid = !std::isnan(imp_kwh) && imp_kwh >= 0.0f &&
+                      (!_telemetry.energy_valid || imp_kwh >= _telemetry.import_kwh) &&
+                      (_telemetry.import_kwh == 0.0f || imp_kwh > 0.0f);
+      bool expValid = !std::isnan(exp_kwh) && exp_kwh >= 0.0f &&
+                      (!_telemetry.energy_valid || exp_kwh >= _telemetry.export_kwh) &&
+                      (_telemetry.export_kwh == 0.0f || exp_kwh > 0.0f);
+      if (impValid) _telemetry.import_kwh = imp_kwh;
+      if (expValid) _telemetry.export_kwh = exp_kwh;
+      if (!std::isnan(imp_kwh) && !std::isnan(exp_kwh)) {
+        _telemetry.energy_valid = true;
+      }
       portEXIT_CRITICAL(&_spinlock);
     }
   }
