@@ -1,6 +1,5 @@
 #include "ddsu666_master.h"
 #include "chint_reader_config.h"
-#include <Preferences.h>
 #include <cmath>
 #include <cstring>
 
@@ -40,9 +39,10 @@ static const uint16_t CRC16_TABLE[256] PROGMEM = {
   0x8201, 0x42C0, 0x4380, 0x8341, 0x4100, 0x81C1, 0x8081, 0x4040
 };
 
-DDSU666Master::DDSU666Master()
-  : _slaveId(DEFAULT_SLAVE_ID),
-    _dataCb(nullptr),
+DDSU666Master::DDSU666Master(DeviceConfigStore &config)
+  : _config(config),
+    _slaveId(DEFAULT_SLAVE_ID),
+    _seq(0),
     _spinlock(portMUX_INITIALIZER_UNLOCKED),
     _lastEnergyPoll(0),
     _lastRateCalcTime(0),
@@ -76,14 +76,9 @@ float DDSU666Master::parseIEEE754(const uint8_t *p) {
   return val;
 }
 
-void DDSU666Master::begin(uint8_t slaveId) {
-  _prefs.begin("chint", false);
-  uint8_t savedSlaveId = _prefs.getUChar("slave_id", slaveId);
-  if (savedSlaveId >= 1 && savedSlaveId <= 247) {
-    _slaveId = savedSlaveId;
-  } else {
-    _slaveId = slaveId;
-  }
+void DDSU666Master::begin(uint8_t defaultSlaveId) {
+  uint8_t savedSlaveId = _config.get().slaveId;
+  _slaveId = (savedSlaveId >= 1 && savedSlaveId <= 247) ? savedSlaveId : defaultSlaveId;
   _stats.slave_id = _slaveId;
 
   Serial.printf("[DDSU666Master] Chint Slave ID: %u\n", _slaveId);
@@ -123,7 +118,7 @@ void DDSU666Master::begin(uint8_t slaveId) {
 }
 
 void DDSU666Master::setSlaveId(uint8_t slaveId) {
-  if (slaveId < 1 || slaveId > 247) {
+  if (!_config.setSlaveId(slaveId)) {
     Serial.printf("[DDSU666Master] Invalid Slave ID: %u (must be 1-247)\n", slaveId);
     return;
   }
@@ -132,14 +127,14 @@ void DDSU666Master::setSlaveId(uint8_t slaveId) {
   _stats.slave_id = slaveId;
   portEXIT_CRITICAL(&_spinlock);
 
-  _prefs.putUChar("slave_id", slaveId);
   Serial.printf("[DDSU666Master] Persisted Chint Slave ID %u to NVS\n", slaveId);
 }
 
-ChintTelemetry DDSU666Master::getTelemetry() {
+ChintTelemetry DDSU666Master::getTelemetry(uint32_t *outSeq) {
   ChintTelemetry copy;
   portENTER_CRITICAL(&_spinlock);
   copy = _telemetry;
+  if (outSeq) *outSeq = _seq;
   portEXIT_CRITICAL(&_spinlock);
   return copy;
 }
@@ -190,9 +185,11 @@ bool DDSU666Master::queryModbus(uint8_t slaveId, uint8_t fc, uint16_t startAddre
     size_t available = 0;
     uart_get_buffered_data_len(UART_NUM_1, &available);
     if (available > 0) {
-      int len = uart_read_bytes(UART_NUM_1, responseBuffer + bytesRead, available, pdMS_TO_TICKS(5));
+      size_t remaining = expectedLen - bytesRead;
+      size_t toRead = (available < remaining) ? available : remaining;
+      int len = uart_read_bytes(UART_NUM_1, responseBuffer + bytesRead, toRead, pdMS_TO_TICKS(5));
       if (len > 0) {
-        bytesRead += len;
+        bytesRead += (size_t)len;
         if (bytesRead >= expectedLen) {
           break;
         }
@@ -209,8 +206,8 @@ bool DDSU666Master::queryModbus(uint8_t slaveId, uint8_t fc, uint16_t startAddre
     return false; // Timeout
   }
 
-  // Validate Slave ID & Function Code
-  if (responseBuffer[0] != slaveId || responseBuffer[1] != fc) {
+  // Validate Slave ID, Function Code & Byte Count
+  if (responseBuffer[0] != slaveId || responseBuffer[1] != fc || responseBuffer[2] != (uint8_t)(count * 2)) {
     return false;
   }
 
@@ -262,6 +259,7 @@ void DDSU666Master::loop() {
     if (!std::isnan(f) && f > 40.0f && f < 65.0f) _telemetry.frequency = f;
 
     _telemetry.last_update = now;
+    _seq++;
     _stats.successful_queries++;
     _stats.response_latency_ms = latency;
     _stats.meter_online = true;
@@ -285,7 +283,10 @@ void DDSU666Master::loop() {
 
   // 2. Periodic Chint Energy Accumulator Query (0x4000, 12 registers)
   // Poll immediately on first startup (retry every 1s until valid), then every ENERGY_POLL_INTERVAL_MS (30s)
-  uint32_t energyInterval = _telemetry.energy_valid ? ENERGY_POLL_INTERVAL_MS : 1000UL;
+  portENTER_CRITICAL(&_spinlock);
+  bool energyValidSnap = _telemetry.energy_valid;
+  portEXIT_CRITICAL(&_spinlock);
+  uint32_t energyInterval = energyValidSnap ? ENERGY_POLL_INTERVAL_MS : 1000UL;
   if (_lastEnergyPoll == 0 || (now - _lastEnergyPoll >= energyInterval)) {
     _lastEnergyPoll = now;
     delay(MODBUS_INTER_FRAME_DELAY_MS);
@@ -316,17 +317,11 @@ void DDSU666Master::loop() {
   digitalWrite(STATUS_LED_PIN, HIGH);
 #endif
 
-  // Emit fresh telemetry snapshot to queue/callback
-  if (_dataCb) {
-    ChintTelemetry snap = getTelemetry();
-    _dataCb(snap);
-  }
-
   // Calculate rolling polling rate in Hz (every 1 second)
   if (now - _lastRateCalcTime >= 1000) {
     uint32_t elapsed = now - _lastRateCalcTime;
-    uint32_t curQueries = _stats.successful_queries;
     portENTER_CRITICAL(&_spinlock);
+    uint32_t curQueries = _stats.successful_queries;
     _stats.query_rate_hz = (float)(curQueries - _queriesAtLastCalc) * 1000.0f / (float)elapsed;
     portEXIT_CRITICAL(&_spinlock);
     _queriesAtLastCalc = curQueries;

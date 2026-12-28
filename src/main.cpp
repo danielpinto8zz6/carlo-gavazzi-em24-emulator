@@ -1,29 +1,50 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <DNSServer.h>
 #include <WebServer.h>
 #include <Update.h>
-#include <Preferences.h>
 #include <esp_task_wdt.h>
 #include <ESPmDNS.h>
+#include <cstring>
 #include "chint_reader_config.h"
+#include "device_config_store.h"
 #include "ddsu666_master.h"
 #include "websocket_server_mgr.h"
 #include "carlo_gavazzi_server.h"
 #include "chint_web_server.h"
 #include "chint_mqtt_publisher.h"
 #include "daily_energy_tracker.h"
+#include "system_snapshot.h"
 
-// Core Application Components (SOLID Dependency Inversion)
-static DDSU666Master           s_modbusMaster;
-static WebSocketServerManager  s_wsManager(s_modbusMaster, WS_SERVER_PORT);
-static CarloGavazziServer      s_cgServer(s_modbusMaster, MODBUS_TCP_PORT);
-static DailyEnergyTracker      s_dailyTracker;
-static ChintMqttPublisher      s_mqttPublisher(s_modbusMaster, s_cgServer, &s_dailyTracker);
-static ChintWebServer          s_webServer(s_modbusMaster, s_wsManager, s_cgServer, 80, &s_mqttPublisher, &s_dailyTracker);
+static NvsConfigStorage       s_nvsStorage;
+static DeviceConfigStore      s_configStore(s_nvsStorage);
+static DDSU666Master          s_modbusMaster(s_configStore);
+static DailyEnergyTracker     s_dailyTracker(s_configStore);
+static WebSocketServerManager s_wsManager(s_modbusMaster, s_dailyTracker, WS_SERVER_PORT);
+static CarloGavazziServer     s_cgServer(s_modbusMaster, MODBUS_TCP_PORT);
+static ChintMqttPublisher     s_mqttPublisher(s_modbusMaster, s_cgServer, s_dailyTracker);
+static ChintWebServer         s_webServer(s_modbusMaster, s_wsManager, s_cgServer, s_configStore, s_dailyTracker, 80, &s_mqttPublisher);
 
-// Thread-safe IPC Queue between Core 1 (Modbus Master) and Core 0 (Network / WebSockets)
-static QueueHandle_t s_telemetryQueue = nullptr;
-static bool          s_mdnsStarted = false;
+static bool      s_mdnsStarted = false;
+static bool      s_apActive = false;
+static uint32_t  s_apStartMs = 0;
+static uint32_t  s_lastTelemetrySeq = 0;
+static DNSServer s_dnsServer;
+
+static bool isWifiConfigured(const DeviceConfig &cfg) {
+  return cfg.wifiSsid[0] != '\0' && strcmp(cfg.wifiSsid, "YOUR_WIFI_SSID") != 0;
+}
+
+static void startCaptivePortalAp() {
+  if (s_apActive) return;
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("chint-reader-setup");
+  s_dnsServer.start(53, "*", WiFi.softAPIP());
+  s_apActive = true;
+  s_apStartMs = millis();
+  Serial.printf("[WiFi] Captive Portal AP 'chint-reader-setup' active at %s\n", WiFi.softAPIP().toString().c_str());
+}
 
 static void checkMdns() {
   if (WiFi.status() == WL_CONNECTED && !s_mdnsStarted) {
@@ -40,10 +61,6 @@ static void checkMdns() {
   }
 }
 
-/**
- * @brief Dedicated High-Speed Modbus RTU Master Task on Core 1.
- * Runs in hard real-time without Wi-Fi / TCP interrupt jitter.
- */
 static void modbusEngineTask(void *param) {
   Serial.printf("[Modbus Engine] Dedicated Modbus RTU Task active on Core %d\n", xPortGetCoreID());
   esp_task_wdt_add(NULL);
@@ -55,15 +72,6 @@ static void modbusEngineTask(void *param) {
   }
 }
 
-/**
- * @brief Callback invoked by Modbus Master when a fresh frame is decoded on Core 1.
- */
-static void onFreshModbusData(const ChintTelemetry &data) {
-  if (s_telemetryQueue) {
-    xQueueOverwrite(s_telemetryQueue, &data);
-  }
-}
-
 void setup() {
   Serial.begin(115200);
 
@@ -72,51 +80,49 @@ void setup() {
   digitalWrite(STATUS_LED_PIN, HIGH); // OFF (active LOW)
 #endif
 
-  // 1-element overwrite queue for thread-safe telemetry handoff Core 1 -> Core 0
-  s_telemetryQueue = xQueueCreate(1, sizeof(ChintTelemetry));
+  DeviceConfigDefaults defaults;
+  defaults.wifiSsid   = WIFI_SSID;
+  defaults.wifiPass   = WIFI_PASSWORD;
+  defaults.mqttBroker = MQTT_BROKER_IP;
+  defaults.mqttPort   = MQTT_PORT;
+  defaults.mqttUser   = MQTT_USER;
+  defaults.mqttPass   = MQTT_PASSWORD;
+  defaults.slaveId    = DEFAULT_SLAVE_ID;
+  s_configStore.load(defaults);
 
-  // Connect to Local Wi-Fi Network
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname("chint-reader");
-  WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false); // Disable modem sleep for low-latency (<3ms) WebSocket streaming
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
-    delay(200);
-    Serial.print(".");
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
-    checkMdns();
+  const DeviceConfig &cfg = s_configStore.get();
+  if (!isWifiConfigured(cfg)) {
+    startCaptivePortalAp();
   } else {
-    Serial.println("\n[WiFi] Offline start — will reconnect in background.");
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname("chint-reader");
+    WiFi.setAutoReconnect(true);
+    WiFi.setSleep(false);
+    WiFi.begin(cfg.wifiSsid, cfg.wifiPass);
+    Serial.printf("[WiFi] Connecting to %s", cfg.wifiSsid);
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+      delay(200);
+      Serial.print(".");
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+      checkMdns();
+    } else {
+      Serial.println("\n[WiFi] Offline start — will reconnect in background.");
+    }
   }
 
-  // Initialize Modbus RTU Engine
   s_modbusMaster.begin(DEFAULT_SLAVE_ID);
-  s_modbusMaster.onData(onFreshModbusData);
-
-  // Initialize WebSocket Telemetry Streamer (Port 81)
   s_wsManager.begin();
-
-  // Initialize Victron Carlo Gavazzi Modbus TCP Server (Port 502)
   s_cgServer.begin();
-
-  // Initialize HTTP Web Server & Dashboard UI (Port 80)
   s_webServer.begin();
-
-  // Initialize Daily Energy Tracker (NTP + NVS persistence)
   s_dailyTracker.begin();
+  s_mqttPublisher.begin(cfg.mqttBroker, cfg.mqttPort, cfg.mqttUser, cfg.mqttPass);
 
-  // Initialize MQTT & Home Assistant Auto-Discovery
-  s_mqttPublisher.begin(MQTT_BROKER_IP, MQTT_PORT, MQTT_USER, MQTT_PASSWORD);
+  esp_task_wdt_init(30, true);
+  esp_task_wdt_add(NULL);
 
-  // Hardware Task Watchdog (15s timeout)
-  esp_task_wdt_init(15, true);
-
-  // Pin Real-Time Modbus RTU Engine to Core 1
   xTaskCreatePinnedToCore(
     modbusEngineTask,
     "ChintModbus",
@@ -131,33 +137,44 @@ void setup() {
 }
 
 void loop() {
-  // Service Network Stack (Core 0)
+  esp_task_wdt_reset();
+
+  const DeviceConfig &cfg = s_configStore.get();
   static uint32_t s_lastWifiCheck = 0;
-  if (WiFi.status() != WL_CONNECTED) {
+  if (s_apActive) {
+    s_dnsServer.processNextRequest();
+    if (isWifiConfigured(cfg) && (millis() - s_apStartMs > 300000UL)) {
+      Serial.println("[WiFi] AP fallback timeout (5m) -> rebooting to retry STA");
+      ESP.restart();
+    }
+  } else if (WiFi.status() != WL_CONNECTED) {
     s_mdnsStarted = false;
     if (millis() - s_lastWifiCheck > 5000) {
       s_lastWifiCheck = millis();
       Serial.println("[WiFi] Reconnecting to Wi-Fi...");
       WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      WiFi.begin(cfg.wifiSsid, cfg.wifiPass);
     }
   } else {
     checkMdns();
   }
+
   s_webServer.loop();
   s_wsManager.loop();
   s_cgServer.loop();
   s_mqttPublisher.loop();
 
-  // Drain fresh Modbus telemetry from Core 1 and broadcast to active WebSocket clients
-  ChintTelemetry data;
-  if (s_telemetryQueue && xQueueReceive(s_telemetryQueue, &data, 0) == pdTRUE) {
+  uint32_t seq = 0;
+  ChintTelemetry data = s_modbusMaster.getTelemetry(&seq);
+  if (seq != s_lastTelemetrySeq) {
+    s_lastTelemetrySeq = seq;
     s_dailyTracker.update(data.import_kwh, data.export_kwh);
+
     if (s_wsManager.hasClients()) {
-      ModbusMasterStats stats = s_modbusMaster.getStats();
-      s_wsManager.broadcastTelemetry(data, stats);
+      SystemSnapshot snap = captureSystemSnapshot(data, s_modbusMaster.getStats(), s_dailyTracker.state());
+      s_wsManager.broadcastIfReady(snap, seq, millis());
     }
   }
 
-  vTaskDelay(pdMS_TO_TICKS(2));
+  vTaskDelay(pdMS_TO_TICKS(1));
 }

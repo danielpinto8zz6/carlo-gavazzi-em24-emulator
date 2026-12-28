@@ -4,20 +4,17 @@
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <PubSubClient.h>
-#include "interfaces.h"
+#include "ddsu666_master.h"
 #include "carlo_gavazzi_server.h"
 #include "daily_energy_tracker.h"
 #include "chint_reader_config.h"
 
 /**
  * @brief MQTT Telemetry & Home Assistant Auto-Discovery Publisher for Chint DDSU666 Reader.
- *
- * Connects to the configured MQTT broker, announces all meter and Victron EM24 emulator
- * sensors via Home Assistant MQTT Discovery, and publishes state JSON every 2 seconds.
  */
 class ChintMqttPublisher {
 public:
-  ChintMqttPublisher(IChintMeterReader &reader, CarloGavazziServer &cgServer, DailyEnergyTracker *dailyTracker = nullptr);
+  ChintMqttPublisher(DDSU666Master &reader, CarloGavazziServer &cgServer, DailyEnergyTracker &dailyTracker);
 
   void begin(const char *broker = MQTT_BROKER_IP,
              uint16_t port = MQTT_PORT,
@@ -32,24 +29,28 @@ public:
   void publishState();
 
 private:
-  IChintMeterReader &_reader;
+  DDSU666Master      &_reader;
   CarloGavazziServer &_cgServer;
-  DailyEnergyTracker *_dailyTracker;
+  DailyEnergyTracker &_dailyTracker;
 
-  WiFiClient _wifiClient;
+  WiFiClient   _wifiClient;
   PubSubClient _mqtt;
 
-  String _broker;
+  String   _broker;
   uint16_t _port = MQTT_PORT;
-  String _user;
-  String _pass;
+  String   _user;
+  String   _pass;
 
   uint32_t _lastReconnectAttempt = 0;
   uint32_t _lastStatePublish = 0;
   uint32_t _lastDiscoveryPublish = 0;
+  uint32_t _lastDiscoveryStepMs = 0;
+  size_t   _discoveryIdx = 0;
+  bool     _discoveryPending = false;
   float    _lastPublishedWatts = 0.0f;
   bool     _hasPublishedPower = false;
 
   void connect();
+  void stepDiscovery();
   void onMqttMessage(char *topic, uint8_t *payload, unsigned int length);
 };

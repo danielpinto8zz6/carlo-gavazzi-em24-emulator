@@ -1,6 +1,6 @@
 #pragma once
 
-#include <Arduino.h>
+#include <cstdint>
 
 /**
  * @brief Telemetry measurements read from Chint DDSU666 Modbus registers.

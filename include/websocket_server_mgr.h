@@ -3,41 +3,42 @@
 #include <Arduino.h>
 #include <WebSocketsServer.h>
 #include <ArduinoJson.h>
-#include "interfaces.h"
+#include "ddsu666_master.h"
+#include "daily_energy_tracker.h"
+#include "system_snapshot.h"
 
 /**
- * @brief High-frequency WebSocket Telemetry Streaming & RPC Manager.
- * Implements ITelemetryPublisher interface (LSP / DIP).
- * Emits clean JSON telemetry and emulates Shelly Pro EM RPC NotifyStatus.
+ * @brief High-frequency WebSocket Telemetry Streaming Manager.
  */
-class WebSocketServerManager : public ITelemetryPublisher {
+class WebSocketServerManager {
 public:
-  explicit WebSocketServerManager(IChintMeterReader &reader, uint16_t port = 81);
-  ~WebSocketServerManager() override = default;
+  WebSocketServerManager(DDSU666Master &reader, DailyEnergyTracker &dailyTracker, uint16_t port = 81);
+  ~WebSocketServerManager() = default;
 
-  void begin() override;
-  void loop() override;
+  void begin();
+  void loop();
 
-  // Broadcast fresh meter reading to all connected WebSocket clients
-  void broadcastTelemetry(const ChintTelemetry &data, const ModbusMasterStats &stats) override;
+  void broadcastIfReady(const SystemSnapshot &snap, uint32_t seq, uint32_t nowMs);
+  void broadcastTelemetry(const SystemSnapshot &snap, uint32_t nowMs);
 
-  bool hasClients() const override;
-  uint8_t getClientCount() const override;
-  uint32_t getPacketsBroadcast() const override { return _packetsBroadcast; }
-  std::vector<String> getClientIPs() const override;
+  bool     hasClients() const;
+  uint8_t  getClientCount() const;
+  uint32_t getPacketsBroadcast() const { return _packetsBroadcast; }
+  void     getClientIPs(char out[][16], size_t maxCount, size_t &outCount) const;
 
 private:
-  IChintMeterReader &_reader;
-  WebSocketsServer _ws;
-  uint16_t _port;
-  uint8_t _clientCount;
-  uint32_t _packetsBroadcast;
-  uint32_t _lastBroadcastTime;
+  DDSU666Master      &_reader;
+  DailyEnergyTracker &_dailyTracker;
+  WebSocketsServer    _ws;
+  uint16_t            _port;
+  uint32_t            _packetsBroadcast;
+  uint32_t            _lastBroadcastTime;
+  float               _lastBroadcastWatts;
+  uint32_t            _lastSeq;
 
   char _jsonBuffer[1536];
 
   void onEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length);
   void handleClientMessage(uint8_t num, const uint8_t *payload, size_t length);
   void sendWelcomePacket(uint8_t num);
-  void sendShellyRpcResponse(uint8_t num, int reqId, const char *method);
 };

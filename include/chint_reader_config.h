@@ -34,7 +34,7 @@
 // ================================================================
 // CHINT DDSU666 MODBUS RTU CONFIGURATION
 // ================================================================
-#define DEFAULT_SLAVE_ID      2       // Chint DDSU666 Slave ID (Default 2 on this installation, auto-scans 1/2)
+#define DEFAULT_SLAVE_ID      1       // Chint DDSU666 Slave ID (Default 2 on this installation, auto-scans 1/2)
 #define RS485_BAUD_RATE       9600    // Default Factory Baud Rate for Chint DDSU666
 #define RS485_CONFIG          SERIAL_8N1
 

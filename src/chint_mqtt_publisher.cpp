@@ -1,4 +1,5 @@
 #include "chint_mqtt_publisher.h"
+#include "system_snapshot.h"
 #include <ArduinoJson.h>
 #include <cmath>
 
@@ -43,7 +44,7 @@ static const ChintHaEntityDef CHINT_HA_ENTITIES[] = {
   {"sensor",        "wifi_rssi",          "Wi-Fi Signal",               "wifi_rssi",          "dBm", "signal_strength","measurement",      nullptr,                  "diagnostic", 0}
 };
 
-ChintMqttPublisher::ChintMqttPublisher(IChintMeterReader &reader, CarloGavazziServer &cgServer, DailyEnergyTracker *dailyTracker)
+ChintMqttPublisher::ChintMqttPublisher(DDSU666Master &reader, CarloGavazziServer &cgServer, DailyEnergyTracker &dailyTracker)
   : _reader(reader), _cgServer(cgServer), _dailyTracker(dailyTracker), _mqtt(_wifiClient) {
 }
 
@@ -75,6 +76,10 @@ void ChintMqttPublisher::loop() {
   }
 
   _mqtt.loop();
+
+  if (_discoveryPending) {
+    stepDiscovery();
+  }
 
   uint32_t now = millis();
 
@@ -140,11 +145,23 @@ void ChintMqttPublisher::connect() {
 
 void ChintMqttPublisher::publishDiscovery() {
   if (!_mqtt.connected()) return;
+  _discoveryPending = true;
+  _discoveryIdx = 0;
+  _lastDiscoveryStepMs = 0;
+}
+
+void ChintMqttPublisher::stepDiscovery() {
+  if (!_mqtt.connected() || !_discoveryPending) return;
+  uint32_t now = millis();
+  if (_lastDiscoveryStepMs != 0 && (now - _lastDiscoveryStepMs < 10)) {
+    return;
+  }
+  _lastDiscoveryStepMs = now;
 
   const size_t count = sizeof(CHINT_HA_ENTITIES) / sizeof(CHINT_HA_ENTITIES[0]);
 
-  for (size_t i = 0; i < count; i++) {
-    const auto &e = CHINT_HA_ENTITIES[i];
+  if (_discoveryIdx < count) {
+    const auto &e = CHINT_HA_ENTITIES[_discoveryIdx++];
     StaticJsonDocument<768> doc;
 
     char topic[128];
@@ -185,10 +202,10 @@ void ChintMqttPublisher::publishDiscovery() {
     char payload[640];
     serializeJson(doc, payload, sizeof(payload));
     _mqtt.publish(topic, payload, true);
-    vTaskDelay(pdMS_TO_TICKS(10));
+    return;
   }
 
-  // Publish Rediscovery Button entity
+  // Publish Rediscovery Button entity as final step
   {
     StaticJsonDocument<768> doc;
     doc["name"] = "Rediscover MQTT Entities";
@@ -209,6 +226,7 @@ void ChintMqttPublisher::publishDiscovery() {
     _mqtt.publish("homeassistant/button/" CHINT_MQTT_BASE_TOPIC "/rediscover/config", payload, true);
   }
 
+  _discoveryPending = false;
   _lastDiscoveryPublish = millis();
   Serial.printf("[HA Discovery] Published %u entity discovery configs + rediscover button\n", (unsigned int)count);
 }
@@ -216,44 +234,47 @@ void ChintMqttPublisher::publishDiscovery() {
 void ChintMqttPublisher::publishState() {
   if (!_mqtt.connected()) return;
 
-  ChintTelemetry data = _reader.getTelemetry();
-  ModbusMasterStats stats = _reader.getStats();
+  Em24Status em24 = _cgServer.getStatus();
+  SystemSnapshot snap = captureSystemSnapshot(
+    _reader.getTelemetry(),
+    _reader.getStats(),
+    _dailyTracker.state(),
+    &em24
+  );
 
   StaticJsonDocument<768> doc;
 
   // Avoid publishing initial zeroed telemetry before first Modbus read
-  if (data.last_update > 0) {
-    _lastPublishedWatts = data.active_power;
+  if (snap.telemetry.last_update > 0) {
+    _lastPublishedWatts = snap.telemetry.active_power;
     _hasPublishedPower = true;
-    doc["active_power"]   = round2(data.active_power);
-    doc["voltage"]        = round2(data.voltage);
-    doc["current"]        = round2(data.current);
-    doc["power_factor"]   = round2(data.power_factor);
-    doc["frequency"]      = round2(data.frequency);
-    doc["reactive_power"] = round2(data.reactive_power);
-    doc["apparent_power"] = round2(data.apparent_power);
+    doc["active_power"]   = round2(snap.telemetry.active_power);
+    doc["voltage"]        = round2(snap.telemetry.voltage);
+    doc["current"]        = round2(snap.telemetry.current);
+    doc["power_factor"]   = round2(snap.telemetry.power_factor);
+    doc["frequency"]      = round2(snap.telemetry.frequency);
+    doc["reactive_power"] = round2(snap.telemetry.reactive_power);
+    doc["apparent_power"] = round2(snap.telemetry.apparent_power);
 
-    if (data.energy_valid && (data.import_kwh > 0.0f || data.export_kwh > 0.0f)) {
-      doc["import_kwh"] = round2(data.import_kwh);
-      doc["export_kwh"] = round2(data.export_kwh);
+    if (snap.telemetry.energy_valid && (snap.telemetry.import_kwh > 0.0f || snap.telemetry.export_kwh > 0.0f)) {
+      doc["import_kwh"] = round2(snap.telemetry.import_kwh);
+      doc["export_kwh"] = round2(snap.telemetry.export_kwh);
     }
-    if (_dailyTracker && _dailyTracker->isSynced()) {
-      doc["daily_import_kwh"] = round2(_dailyTracker->getDailyImportKwh());
-      doc["daily_export_kwh"] = round2(_dailyTracker->getDailyExportKwh());
+    if (snap.dailySynced) {
+      doc["daily_import_kwh"] = round2(snap.dailyImportKwh);
+      doc["daily_export_kwh"] = round2(snap.dailyExportKwh);
     }
   }
 
-  doc["meter_online"]        = stats.meter_online ? "ON" : "OFF";
-  float ageSec = _cgServer.getLastQueryAgeSec();
-  bool victronActive = (_cgServer.getClientCount() > 0) || (ageSec >= 0.0f && ageSec < 10.0f);
-  doc["victron_connected"]   = victronActive ? "ON" : "OFF";
+  doc["meter_online"]        = snap.stats.meter_online ? "ON" : "OFF";
+  doc["victron_connected"]   = snap.victronConnected ? "ON" : "OFF";
 
-  doc["query_rate_hz"]       = round2(stats.query_rate_hz);
-  doc["response_latency_ms"] = round2(stats.response_latency_ms);
-  doc["crc_errors"]          = stats.crc_errors;
-  doc["timeout_errors"]      = stats.timeout_errors;
-  doc["victron_clients"]     = _cgServer.getClientCount();
-  doc["victron_queries"]     = _cgServer.getQueryCount();
+  doc["query_rate_hz"]       = round2(snap.stats.query_rate_hz);
+  doc["response_latency_ms"] = round2(snap.stats.response_latency_ms);
+  doc["crc_errors"]          = snap.stats.crc_errors;
+  doc["timeout_errors"]      = snap.stats.timeout_errors;
+  doc["victron_clients"]     = snap.em24.clients;
+  doc["victron_queries"]     = snap.em24.queries;
   doc["wifi_rssi"]           = WiFi.RSSI();
 
   char payload[640];
